@@ -4,7 +4,8 @@ metascan is a small Go library and CLI that exports the schema of PostgreSQL, My
 
 - One model for every source: datasets (tables, views, topics) with fields, types, nullability, defaults, comments, primary keys, foreign keys and indexes.
 - Stable, sorted JSON with a `schema_version`, so snapshots can be committed and reviewed like code.
-- `metascan diff` classifies every change as breaking or non-breaking and exits non-zero on breaking changes.
+- `metascan diff` classifies every change as breaking, risky or safe and exits non-zero on breaking changes.
+- A [file of approved exceptions](#approve-an-intended-change) for changes you make on purpose.
 - Read-only: it only queries system catalogs and the Kafka admin API.
 
 ## Install
@@ -13,7 +14,7 @@ metascan is a small Go library and CLI that exports the schema of PostgreSQL, My
 go install github.com/invincible2511/metascan/cmd/metascan@latest
 ```
 
-Requires Go 1.25 or later. The library has no cgo dependencies.
+Requires Go 1.25 or later. The library has no cgo dependencies. From 0.2.0, each [release](https://github.com/invincible2511/metascan/releases) also has binaries for Linux, macOS and Windows with a `checksums.txt`.
 
 ## Export PostgreSQL schema to JSON
 
@@ -49,42 +50,96 @@ metascan diff old.json new.json
 ```
 
 ```text
-4 changes, 2 breaking
+5 changes, 2 breaking, 1 risky
 
 shop.customers
-  - field name: character varying(100)  [breaking]
+  - field name: character varying(100)  [breaking: field-removed]
+  - index customers_email_key: unique btree (email)  [risky: unique-index-removed]
 
 shop.orders
-  ~ field status: type character varying(20) -> text  [breaking]
+  ~ field status: type character varying(20) -> integer  [breaking: field-type-changed]
   + field coupon: text
 
 shop.refunds
   + dataset: table
 ```
 
-Add `--json` for machine-readable output. Flags may come before or after the file names.
+Use `--format json` for machine-readable output (`--json` is a shortcut) or `--format markdown` for a pull request. Flags may come before or after the file names.
 
-| Exit code | Meaning |
-|-----------|---------|
-| 0 | No change matched `--fail-on` |
-| 1 | A change matched `--fail-on` (`breaking` by default; `any` or `none` also accepted) |
-| 2 | Usage error, unreadable snapshot or extraction failure |
+| `--fail-on` | Exits 1 when there is |
+|-------------|-----------------------|
+| `breaking` (default) | a breaking change |
+| `risky` | a breaking or risky change |
+| `any` | any change |
+| `none` | never |
 
-### What counts as breaking
+It exits 0 otherwise, and 2 on a usage error, an unreadable file or a failed extraction.
 
-| Change | Breaking |
-|--------|----------|
-| Dataset removed, or its kind changed (table to view) | yes |
-| Field removed, or its type changed | yes |
-| Field changed from nullable to NOT NULL | yes |
-| NOT NULL field without a default added to a table | yes |
-| Default dropped from a NOT NULL field | yes |
-| Primary key added, removed or changed | yes |
-| Foreign key added or changed; unique index added or changed | yes |
-| Dataset or nullable field added; NOT NULL to nullable | no |
-| Default, comment, non-unique index, topic partitions, replication or configs changed | no |
+### Rules
 
-Field order is ignored. The rules take the view of existing readers and writers of a dataset; if they do not fit your policy, use `--json` and apply your own.
+- **Breaking:** an existing reader or writer can fail.
+- **Risky:** clients keep working, but data, ordering or a guarantee can be lost.
+- **Safe:** existing readers and writers are not affected.
+
+| Rule | Reported when | Level |
+|------|---------------|-------|
+| `dataset-removed` | Table, view or topic removed | breaking |
+| `dataset-kind-changed` | Table became a view, or similar | breaking |
+| `field-removed` | Field removed | breaking |
+| `field-type-changed` | Type changed in any way not listed as widened | breaking |
+| `field-made-required` | Nullable field became NOT NULL | breaking |
+| `required-field-added` | NOT NULL field without a default added to a table | breaking |
+| `required-default-dropped` | Default dropped from a NOT NULL field | breaking |
+| `primary-key-changed` | Primary key added, removed or changed | breaking |
+| `foreign-key-added` | Foreign key added to existing data | breaking |
+| `foreign-key-changed` | Foreign key points somewhere else | breaking |
+| `unique-index-added` | Unique index added, or its definition changed | breaking |
+| `unique-index-removed` | Unique index removed or no longer unique; upserts may need it | risky |
+| `topic-partitions-changed` | Partition count changed; keys can move to another partition and lose their order | risky |
+| `topic-retention-changed` | `retention.ms` or `retention.bytes` is shorter, or may be because one side uses the broker default | risky |
+| `topic-cleanup-policy-changed` | `cleanup.policy` changed, for example `compact` to `delete` | risky |
+| `topic-replication-reduced` | Fewer replicas | risky |
+| `dataset-added` | Table, view or topic added | safe |
+| `field-added` | Nullable field, or field with a default, added | safe |
+| `field-type-widened` | Longer `varchar`, `varbinary` or `bit varying`; more `numeric` digits with the same scale; PostgreSQL `varchar` to `text` | safe |
+| `field-made-nullable` | NOT NULL field became nullable | safe |
+| `field-default-changed` | Default added or changed, or dropped from a nullable field | safe |
+| `foreign-key-on-new-field` | Foreign key on nullable fields added in the same change | safe |
+| `foreign-key-renamed` | Same foreign key, new name | safe |
+| `foreign-key-removed` | Foreign key removed | safe |
+| `index-renamed` | Same index, new name | safe |
+| `index-changed` | Other index added, removed or changed | safe |
+| `topic-replication-changed` | More replicas | safe |
+| `topic-config-changed` | Any other topic config change | safe |
+| `property-changed` | MySQL engine or collation changed | safe |
+| `description-changed` | Comment changed | safe |
+
+Field order is ignored. `integer` to `bigint` counts as breaking, because a client that reads 32-bit integers can overflow. A wider `varchar` can still be too long for a copy of the table in another system, so check your consumers.
+
+### Approve an intended change
+
+List reviewed changes in a file, and they no longer fail the build. They still appear in the report, with your reason.
+
+```json
+{
+  "version": "1",
+  "allow": [
+    {
+      "rule": "field-removed",
+      "dataset": "shop.customers",
+      "name": "name",
+      "reason": "Split into first_name and last_name; no readers left",
+      "expires": "2027-03-31"
+    }
+  ]
+}
+```
+
+```sh
+metascan diff --allow schema/allow.json schema/snapshot.json current.json
+```
+
+`rule`, `dataset` and `name` must match the report exactly. Leave `name` out for a change to the dataset itself. A renamed index or key is listed under its old name. `expires` is optional and is the last day the entry applies, in UTC. metascan warns about entries that have expired or match nothing. Remove those: an entry does not record the old and new values, so it would also cover a later change with the same rule and name.
 
 ## Detect schema drift in CI
 
@@ -112,14 +167,19 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25"
-      - run: go install github.com/invincible2511/metascan/cmd/metascan@latest
+      - run: go install github.com/invincible2511/metascan/cmd/metascan@v0.2.0
       - name: Apply migrations
         run: ./scripts/migrate.sh   # replace with your migration tool
       - run: metascan extract --source postgres --schema public --no-timestamp -o current.json
-      - run: metascan diff schema/snapshot.json current.json
+      - uses: invincible2511/metascan@v0.2.0
+        with:
+          old: schema/snapshot.json
+          new: current.json
 ```
 
-When a breaking change is intended, regenerate `schema/snapshot.json` in the same pull request so reviewers see the change in the diff. Pin a released version instead of `@latest` once one exists.
+The action prints the report, adds it to the job summary, and fails the job on breaking changes. Optional inputs: `fail-on`, `allow` and `version`. Outside GitHub Actions, run `metascan diff schema/snapshot.json current.json`.
+
+When a breaking change is intended, regenerate `schema/snapshot.json` in the same pull request so reviewers see the change in the diff. If the snapshot should stay as it is, [approve the change](#approve-an-intended-change) instead.
 
 ## Library usage
 
@@ -226,7 +286,7 @@ Datasets are sorted by namespace and name, fields by position, keys and indexes 
 - PostgreSQL partitions are folded into their parent table; check constraints, triggers, sequences, functions, enums and other user-defined types are not extracted (columns of those types show the type name).
 - MySQL check constraints, triggers and routines are not extracted.
 - Kafka has no record schemas, so topics have no fields. Schema Registry is not supported. The CLI supports plaintext and TLS; SASL is available only through the library (`kafka.Connector.Options`).
-- Renames are reported as a removal plus an addition.
+- Renamed tables and fields are reported as a removal plus an addition. Renamed indexes and foreign keys are recognised.
 - Extraction reads system catalogs, so the role only needs to connect; objects it cannot use are still listed in PostgreSQL.
 
 ## FAQ

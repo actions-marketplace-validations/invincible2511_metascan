@@ -266,6 +266,10 @@ func TestCompare(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := diff.Compare(tt.before, tt.after)
+			for i := range got.Changes {
+				// Rules and severities are covered by TestRules.
+				got.Changes[i].Rule, got.Changes[i].Severity = "", ""
+			}
 			if !reflect.DeepEqual(got.Changes, tt.want) {
 				t.Errorf("Compare() changes:\n got: %+v\nwant: %+v", got.Changes, tt.want)
 			}
@@ -273,7 +277,7 @@ func TestCompare(t *testing.T) {
 			for _, c := range tt.want {
 				wantBreaking = wantBreaking || c.Breaking
 			}
-			if got.HasBreaking() != wantBreaking {
+			if got := diff.Compare(tt.before, tt.after); got.HasBreaking() != wantBreaking {
 				t.Errorf("HasBreaking() = %v, want %v", got.HasBreaking(), wantBreaking)
 			}
 		})
@@ -307,16 +311,16 @@ func TestWriteText(t *testing.T) {
 	if err := diff.Compare(before, after).WriteText(&buf); err != nil {
 		t.Fatal(err)
 	}
-	want := `4 changes, 2 breaking
+	want := `4 changes, 2 breaking, 0 risky
 
 public.legacy
-  - dataset: table  [breaking]
+  - dataset: table  [breaking: dataset-removed]
 
 public.orders
   + dataset: table
 
 public.users
-  ~ field id: type bigint -> integer  [breaking]
+  ~ field id: type bigint -> integer  [breaking: field-type-changed]
   + field note: text
 `
 	if buf.String() != want {

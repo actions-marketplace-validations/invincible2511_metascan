@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -85,13 +86,15 @@ func TestParseDiff(t *testing.T) {
 		want    diffConfig
 		wantErr string
 	}{
-		{name: "defaults", args: []string{"a.json", "b.json"}, want: diffConfig{oldPath: "a.json", newPath: "b.json", failOn: "breaking"}},
-		{name: "flags after files", args: []string{"a.json", "b.json", "--json", "--fail-on", "any"}, want: diffConfig{oldPath: "a.json", newPath: "b.json", json: true, failOn: "any"}},
-		{name: "flags between files", args: []string{"a.json", "--fail-on=none", "b.json"}, want: diffConfig{oldPath: "a.json", newPath: "b.json", failOn: "none"}},
-		{name: "double dash", args: []string{"--json", "--", "-old.json", "b.json"}, want: diffConfig{oldPath: "-old.json", newPath: "b.json", json: true, failOn: "breaking"}},
+		{name: "defaults", args: []string{"a.json", "b.json"}, want: diffConfig{oldPath: "a.json", newPath: "b.json", format: "text", failOn: "breaking"}},
+		{name: "flags after files", args: []string{"a.json", "b.json", "--json", "--fail-on", "any"}, want: diffConfig{oldPath: "a.json", newPath: "b.json", format: "json", failOn: "any"}},
+		{name: "flags between files", args: []string{"a.json", "--fail-on=none", "b.json"}, want: diffConfig{oldPath: "a.json", newPath: "b.json", format: "text", failOn: "none"}},
+		{name: "format and allow", args: []string{"--format", "markdown", "--allow", "ok.json", "--fail-on", "risky", "a.json", "b.json"}, want: diffConfig{oldPath: "a.json", newPath: "b.json", format: "markdown", failOn: "risky", allow: "ok.json"}},
+		{name: "bad format", args: []string{"--format", "xml", "a", "b"}, wantErr: `--format must be text, json or markdown`},
+		{name: "double dash", args: []string{"--json", "--", "-old.json", "b.json"}, want: diffConfig{oldPath: "-old.json", newPath: "b.json", format: "json", failOn: "breaking"}},
 		{name: "one file", args: []string{"a.json"}, wantErr: "want 2 snapshot files, got 1"},
 		{name: "three files", args: []string{"a", "b", "c"}, wantErr: "got 3"},
-		{name: "bad fail-on", args: []string{"--fail-on", "sometimes", "a", "b"}, wantErr: `--fail-on must be breaking, any or none`},
+		{name: "bad fail-on", args: []string{"--fail-on", "sometimes", "a", "b"}, wantErr: `--fail-on must be breaking, risky, any or none`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -175,8 +178,8 @@ func TestRunDiff(t *testing.T) {
 		{"no changes", []string{base, base}, exitOK, "No schema changes."},
 		{"additive change passes", []string{base, additive}, exitOK, "+ field note: text"},
 		{"additive change fails with --fail-on any", []string{base, additive, "--fail-on", "any"}, exitChanges, "1 change, 0 breaking"},
-		{"breaking change fails", []string{base, breaking}, exitChanges, "- field id: bigint  [breaking]"},
-		{"breaking change ignored with --fail-on none", []string{"--fail-on=none", base, breaking}, exitOK, "[breaking]"},
+		{"breaking change fails", []string{base, breaking}, exitChanges, "- field id: bigint  [breaking: field-removed]"},
+		{"breaking change ignored with --fail-on none", []string{"--fail-on=none", base, breaking}, exitOK, "[breaking: field-removed]"},
 		{"missing file", []string{base, filepath.Join(t.TempDir(), "nope.json")}, exitError, ""},
 		{"usage error", []string{base}, exitError, ""},
 	}
@@ -209,6 +212,7 @@ func TestRunDiffJSON(t *testing.T) {
 		Breaking bool `json:"breaking"`
 		Changes  []struct {
 			Action, Object, Dataset, Name, Attribute, Old, New string
+			Rule, Severity                                     string
 			Breaking                                           bool
 		} `json:"changes"`
 	}
@@ -220,8 +224,61 @@ func TestRunDiffJSON(t *testing.T) {
 	}
 	c := got.Changes[0]
 	if c.Action != "modified" || c.Object != "field" || c.Dataset != "public.users" || c.Name != "id" ||
-		c.Attribute != "type" || c.Old != "bigint" || c.New != "text" || !c.Breaking {
+		c.Attribute != "type" || c.Old != "bigint" || c.New != "text" || !c.Breaking || c.Rule != "field-type-changed" || c.Severity != "breaking" {
 		t.Errorf("unexpected change: %+v", c)
+	}
+}
+
+func TestRunDiffAllow(t *testing.T) {
+	id := metascan.Field{Name: "id", Type: "bigint", Position: 1}
+	note := metascan.Field{Name: "note", Type: "text", Nullable: true, Position: 2}
+	before := writeSnapshot(t, snapshot(id, note))
+	after := writeSnapshot(t, snapshot(id))
+	entry := `{"rule":"field-removed","dataset":"public.users","name":"note","reason":"unused"%s}`
+
+	tests := []struct {
+		name       string
+		file       string
+		args       []string
+		wantCode   int
+		wantStderr string
+	}{
+		{"allowed", fmt.Sprintf(entry, ""), nil, exitOK, ""},
+		{"allowed also for --fail-on any", fmt.Sprintf(entry, ""), []string{"--fail-on", "any"}, exitOK, ""},
+		{"expired", fmt.Sprintf(entry, `,"expires":"2020-01-01"`), nil, exitChanges, "expired on 2020-01-01"},
+		{"unknown rule", `{"rule":"nope","dataset":"public.users","reason":"x"}`, nil, exitError, `unknown rule "nope"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "allow.json")
+			if err := os.WriteFile(path, []byte(`{"version":"1","allow":[`+tt.file+`]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			code := run(append([]string{"diff", "--allow", path, before, after}, tt.args...), &stdout, &stderr)
+			if code != tt.wantCode {
+				t.Errorf("exit code = %d, want %d (stderr: %s)", code, tt.wantCode, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tt.wantStderr) || tt.wantStderr == "" && stderr.Len() > 0 {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestRunDiffFailOnRisky(t *testing.T) {
+	topic := func(partitions int) string {
+		return writeSnapshot(t, metascan.Catalog{
+			SchemaVersion: metascan.SchemaVersion,
+			Source:        metascan.Source{Type: "kafka"},
+			Datasets:      []metascan.Dataset{{Name: "orders", Kind: metascan.KindTopic, Topic: &metascan.Topic{Partitions: partitions, ReplicationFactor: 3}}},
+		})
+	}
+	before, after := topic(3), topic(6)
+	for failOn, want := range map[string]int{"breaking": exitOK, "risky": exitChanges} {
+		if got := run([]string{"diff", "--fail-on", failOn, before, after}, io.Discard, io.Discard); got != want {
+			t.Errorf("--fail-on %s: exit code = %d, want %d", failOn, got, want)
+		}
 	}
 }
 

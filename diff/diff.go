@@ -1,11 +1,8 @@
 // Package diff compares two catalog snapshots and classifies each difference
-// as breaking or non-breaking, for schema-drift checks.
+// as breaking, risky or safe, for schema-drift checks.
 //
-// A change is breaking when it can make an existing reader or writer of the
-// dataset fail: removing a dataset or field, changing a type, tightening
-// nullability, adding a required field, changing a primary key, or adding a
-// foreign key or unique index. Additive and descriptive changes are not
-// breaking. Field positions are ignored.
+// Every change carries the Rule that matched, and the rule decides the
+// Severity. Field positions are ignored.
 package diff
 
 import (
@@ -54,6 +51,12 @@ type Change struct {
 	Old       string `json:"old,omitempty"`
 	New       string `json:"new,omitempty"`
 	Breaking  bool   `json:"breaking"`
+
+	Rule     Rule     `json:"rule"`
+	Severity Severity `json:"severity"`
+	// Allowed is the reason given in an allow file. Allowed changes stay in
+	// the report but no longer count as breaking or risky.
+	Allowed string `json:"allowed,omitempty"`
 }
 
 // Report is the result of Compare.
@@ -61,16 +64,30 @@ type Report struct {
 	Changes []Change `json:"changes"`
 }
 
-// HasBreaking reports whether any change is breaking.
-func (r Report) HasBreaking() bool {
-	return slices.ContainsFunc(r.Changes, func(c Change) bool { return c.Breaking })
-}
+// HasBreaking reports whether any change is breaking and not allowed.
+func (r Report) HasBreaking() bool { return r.BreakingCount() > 0 }
 
-// BreakingCount returns the number of breaking changes.
-func (r Report) BreakingCount() int {
+// BreakingCount returns the number of breaking changes that are not allowed.
+func (r Report) BreakingCount() int { return r.count(SeverityBreaking) }
+
+// RiskyCount returns the number of risky changes that are not allowed.
+func (r Report) RiskyCount() int { return r.count(SeverityRisky) }
+
+// AllowedCount returns the number of changes covered by an allow file.
+func (r Report) AllowedCount() int {
 	n := 0
 	for _, c := range r.Changes {
-		if c.Breaking {
+		if c.Allowed != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func (r Report) count(s Severity) int {
+	n := 0
+	for _, c := range r.Changes {
+		if c.Severity == s && c.Allowed == "" {
 			n++
 		}
 	}
@@ -90,9 +107,9 @@ func Compare(before, after metascan.Catalog) Report {
 		n, inNew := news[k]
 		switch {
 		case !inNew:
-			r.add(Change{Action: Removed, Object: ObjectDataset, Dataset: o.ID(), Old: o.Kind, Breaking: true})
+			r.add(RuleDatasetRemoved, Change{Action: Removed, Object: ObjectDataset, Dataset: o.ID(), Old: o.Kind})
 		case !inOld:
-			r.add(Change{Action: Added, Object: ObjectDataset, Dataset: n.ID(), New: n.Kind})
+			r.add(RuleDatasetAdded, Change{Action: Added, Object: ObjectDataset, Dataset: n.ID(), New: n.Kind})
 		default:
 			r.compareDataset(o, n)
 		}
@@ -100,19 +117,23 @@ func Compare(before, after metascan.Catalog) Report {
 	return r
 }
 
-func (r *Report) add(c Change) { r.Changes = append(r.Changes, c) }
+func (r *Report) add(rule Rule, c Change) {
+	c.Rule, c.Severity = rule, rule.Severity()
+	c.Breaking = c.Severity == SeverityBreaking
+	r.Changes = append(r.Changes, c)
+}
 
 func (r *Report) compareDataset(o, n metascan.Dataset) {
 	id := n.ID()
 	if o.Kind != n.Kind {
-		r.add(Change{Action: Modified, Object: ObjectDataset, Dataset: id, Attribute: "kind", Old: o.Kind, New: n.Kind, Breaking: true})
+		r.add(RuleDatasetKindChanged, Change{Action: Modified, Object: ObjectDataset, Dataset: id, Attribute: "kind", Old: o.Kind, New: n.Kind})
 	}
 	if o.Description != n.Description {
-		r.add(Change{Action: Modified, Object: ObjectDataset, Dataset: id, Attribute: "description", Old: o.Description, New: n.Description})
+		r.add(RuleDescriptionChanged, Change{Action: Modified, Object: ObjectDataset, Dataset: id, Attribute: "description", Old: o.Description, New: n.Description})
 	}
 	r.compareFields(id, o, n)
 	if !slices.Equal(o.PrimaryKey, n.PrimaryKey) {
-		c := Change{Object: ObjectPrimaryKey, Dataset: id, Old: list(o.PrimaryKey), New: list(n.PrimaryKey), Breaking: true}
+		c := Change{Object: ObjectPrimaryKey, Dataset: id, Old: list(o.PrimaryKey), New: list(n.PrimaryKey)}
 		switch {
 		case len(o.PrimaryKey) == 0:
 			c.Action = Added
@@ -121,59 +142,90 @@ func (r *Report) compareDataset(o, n metascan.Dataset) {
 		default:
 			c.Action = Modified
 		}
-		r.add(c)
+		r.add(RulePrimaryKeyChanged, c)
 	}
-	r.compareForeignKeys(id, o.ForeignKeys, n.ForeignKeys)
+	r.compareForeignKeys(id, o, n)
 	r.compareIndexes(id, o.Indexes, n.Indexes)
 	r.compareTopic(id, o.Topic, n.Topic)
-	r.compareMap(id, ObjectProperty, o.Properties, n.Properties)
+	r.compareMap(id, ObjectProperty, o.Properties, n.Properties, func(_, _, _ string) Rule { return RulePropertyChanged })
 }
 
 func (r *Report) compareFields(id string, o, n metascan.Dataset) {
 	for _, of := range o.Fields {
 		if _, ok := n.Field(of.Name); !ok {
-			r.add(Change{Action: Removed, Object: ObjectField, Dataset: id, Name: of.Name, Old: of.Type, Breaking: true})
+			r.add(RuleFieldRemoved, Change{Action: Removed, Object: ObjectField, Dataset: id, Name: of.Name, Old: of.Type})
 		}
 	}
 	for _, nf := range n.Fields {
 		of, ok := o.Field(nf.Name)
 		if !ok {
-			required := !nf.Nullable && nf.Default == nil && n.Kind == metascan.KindTable
-			r.add(Change{Action: Added, Object: ObjectField, Dataset: id, Name: nf.Name, New: describeField(nf), Breaking: required})
+			rule := RuleFieldAdded
+			if !nf.Nullable && nf.Default == nil && n.Kind == metascan.KindTable {
+				rule = RuleRequiredFieldAdded
+			}
+			r.add(rule, Change{Action: Added, Object: ObjectField, Dataset: id, Name: nf.Name, New: describeField(nf)})
 			continue
 		}
-		field := func(attr, ov, nv string, breaking bool) {
-			r.add(Change{Action: Modified, Object: ObjectField, Dataset: id, Name: nf.Name, Attribute: attr, Old: ov, New: nv, Breaking: breaking})
+		field := func(rule Rule, attr, ov, nv string) {
+			r.add(rule, Change{Action: Modified, Object: ObjectField, Dataset: id, Name: nf.Name, Attribute: attr, Old: ov, New: nv})
 		}
 		if of.Type != nf.Type {
-			field("type", of.Type, nf.Type, true)
+			rule := RuleFieldTypeChanged
+			if widens(of.Type, nf.Type) {
+				rule = RuleFieldTypeWidened
+			}
+			field(rule, "type", of.Type, nf.Type)
 		}
 		if of.Nullable != nf.Nullable {
-			field("nullable", strconv.FormatBool(of.Nullable), strconv.FormatBool(nf.Nullable), !nf.Nullable)
+			rule := RuleFieldMadeRequired
+			if nf.Nullable {
+				rule = RuleFieldMadeNullable
+			}
+			field(rule, "nullable", strconv.FormatBool(of.Nullable), strconv.FormatBool(nf.Nullable))
 		}
 		if !equalPtr(of.Default, nf.Default) {
-			// Dropping the default of a NOT NULL column breaks writers that relied on it.
-			field("default", deref(of.Default), deref(nf.Default), nf.Default == nil && !nf.Nullable)
+			rule := RuleFieldDefaultChanged
+			// Writers that relied on the default of a NOT NULL column now fail.
+			if nf.Default == nil && !nf.Nullable {
+				rule = RuleRequiredDefaultDropped
+			}
+			field(rule, "default", deref(of.Default), deref(nf.Default))
 		}
 		if of.Description != nf.Description {
-			field("description", of.Description, nf.Description, false)
+			field(RuleDescriptionChanged, "description", of.Description, nf.Description)
 		}
 	}
 }
 
-func (r *Report) compareForeignKeys(id string, o, n []metascan.ForeignKey) {
-	om := byName(o, func(fk metascan.ForeignKey) string { return fk.Name })
-	nm := byName(n, func(fk metascan.ForeignKey) string { return fk.Name })
+func (r *Report) compareForeignKeys(id string, o, n metascan.Dataset) {
+	om := byName(o.ForeignKeys, func(fk metascan.ForeignKey) string { return fk.Name })
+	nm := byName(n.ForeignKeys, func(fk metascan.ForeignKey) string { return fk.Name })
+	renamed := renames(om, nm, describeFK)
 	for _, name := range sortedNames(om, nm) {
 		of, inOld := om[name]
 		nf, inNew := nm[name]
+		c := Change{Object: ObjectForeignKey, Dataset: id, Name: name}
 		switch {
 		case !inNew:
-			r.add(Change{Action: Removed, Object: ObjectForeignKey, Dataset: id, Name: name, Old: describeFK(of)})
+			if newName, ok := renamed[name]; ok {
+				r.add(RuleForeignKeyRenamed, renameOf(c, newName))
+				continue
+			}
+			c.Action, c.Old = Removed, describeFK(of)
+			r.add(RuleForeignKeyRemoved, c)
 		case !inOld:
-			r.add(Change{Action: Added, Object: ObjectForeignKey, Dataset: id, Name: name, New: describeFK(nf), Breaking: true})
+			if isRenameTarget(renamed, name) {
+				continue
+			}
+			rule := RuleForeignKeyAdded
+			if onlyNewOptionalFields(nf.Columns, o, n) {
+				rule = RuleForeignKeyOnNewField
+			}
+			c.Action, c.New = Added, describeFK(nf)
+			r.add(rule, c)
 		case describeFK(of) != describeFK(nf):
-			r.add(Change{Action: Modified, Object: ObjectForeignKey, Dataset: id, Name: name, Old: describeFK(of), New: describeFK(nf), Breaking: true})
+			c.Action, c.Old, c.New = Modified, describeFK(of), describeFK(nf)
+			r.add(RuleForeignKeyChanged, c)
 		}
 	}
 }
@@ -181,17 +233,37 @@ func (r *Report) compareForeignKeys(id string, o, n []metascan.ForeignKey) {
 func (r *Report) compareIndexes(id string, o, n []metascan.Index) {
 	om := byName(o, func(ix metascan.Index) string { return ix.Name })
 	nm := byName(n, func(ix metascan.Index) string { return ix.Name })
+	renamed := renames(om, nm, describeIndex)
 	for _, name := range sortedNames(om, nm) {
 		oi, inOld := om[name]
 		ni, inNew := nm[name]
+		c := Change{Object: ObjectIndex, Dataset: id, Name: name}
+		rule := RuleIndexChanged
+		switch {
+		case ni.Unique:
+			rule = RuleUniqueIndexAdded
+		case oi.Unique:
+			// Upserts that name the columns (ON CONFLICT) need the index.
+			rule = RuleUniqueIndexRemoved
+		}
 		switch {
 		case !inNew:
-			r.add(Change{Action: Removed, Object: ObjectIndex, Dataset: id, Name: name, Old: describeIndex(oi)})
+			if newName, ok := renamed[name]; ok {
+				r.add(RuleIndexRenamed, renameOf(c, newName))
+				continue
+			}
+			c.Action, c.Old = Removed, describeIndex(oi)
 		case !inOld:
-			r.add(Change{Action: Added, Object: ObjectIndex, Dataset: id, Name: name, New: describeIndex(ni), Breaking: ni.Unique})
+			if isRenameTarget(renamed, name) {
+				continue
+			}
+			c.Action, c.New = Added, describeIndex(ni)
 		case describeIndex(oi) != describeIndex(ni):
-			r.add(Change{Action: Modified, Object: ObjectIndex, Dataset: id, Name: name, Old: describeIndex(oi), New: describeIndex(ni), Breaking: ni.Unique})
+			c.Action, c.Old, c.New = Modified, describeIndex(oi), describeIndex(ni)
+		default:
+			continue
 		}
+		r.add(rule, c)
 	}
 }
 
@@ -207,27 +279,70 @@ func (r *Report) compareTopic(id string, o, n *metascan.Topic) {
 		nt = *n
 	}
 	if ot.Partitions != nt.Partitions {
-		r.add(Change{Action: Modified, Object: ObjectTopic, Dataset: id, Attribute: "partitions", Old: strconv.Itoa(ot.Partitions), New: strconv.Itoa(nt.Partitions)})
+		r.add(RuleTopicPartitionsChanged, Change{Action: Modified, Object: ObjectTopic, Dataset: id, Attribute: "partitions", Old: strconv.Itoa(ot.Partitions), New: strconv.Itoa(nt.Partitions)})
 	}
 	if ot.ReplicationFactor != nt.ReplicationFactor {
-		r.add(Change{Action: Modified, Object: ObjectTopic, Dataset: id, Attribute: "replication_factor", Old: strconv.Itoa(ot.ReplicationFactor), New: strconv.Itoa(nt.ReplicationFactor)})
+		rule := RuleTopicReplicationChanged
+		if nt.ReplicationFactor < ot.ReplicationFactor {
+			rule = RuleTopicReplicationReduced
+		}
+		r.add(rule, Change{Action: Modified, Object: ObjectTopic, Dataset: id, Attribute: "replication_factor", Old: strconv.Itoa(ot.ReplicationFactor), New: strconv.Itoa(nt.ReplicationFactor)})
 	}
-	r.compareMap(id, ObjectConfig, ot.Configs, nt.Configs)
+	r.compareMap(id, ObjectConfig, ot.Configs, nt.Configs, configRule)
 }
 
-func (r *Report) compareMap(id string, obj Object, o, n map[string]string) {
+func (r *Report) compareMap(id string, obj Object, o, n map[string]string, rule func(name, before, after string) Rule) {
 	for _, k := range sortedNames(o, n) {
 		ov, inOld := o[k]
 		nv, inNew := n[k]
+		c := Change{Action: Modified, Object: obj, Dataset: id, Name: k, Old: ov, New: nv}
 		switch {
 		case !inNew:
-			r.add(Change{Action: Removed, Object: obj, Dataset: id, Name: k, Old: ov})
+			c.Action = Removed
 		case !inOld:
-			r.add(Change{Action: Added, Object: obj, Dataset: id, Name: k, New: nv})
-		case ov != nv:
-			r.add(Change{Action: Modified, Object: obj, Dataset: id, Name: k, Old: ov, New: nv})
+			c.Action = Added
+		case ov == nv:
+			continue
+		}
+		r.add(rule(k, ov, nv), c)
+	}
+}
+
+// renames pairs items that exist only in the old map with items of the same
+// definition that exist only in the new one, as old name to new name.
+func renames[T any](o, n map[string]T, describe func(T) string) map[string]string {
+	added := map[string][]string{}
+	for _, name := range sortedNames(n, nil) {
+		if _, existed := o[name]; !existed {
+			d := describe(n[name])
+			added[d] = append(added[d], name)
 		}
 	}
+	pairs := map[string]string{}
+	for _, name := range sortedNames(o, nil) {
+		if _, kept := n[name]; kept {
+			continue
+		}
+		if d := describe(o[name]); len(added[d]) > 0 {
+			pairs[name] = added[d][0]
+			added[d] = added[d][1:]
+		}
+	}
+	return pairs
+}
+
+func isRenameTarget(renamed map[string]string, name string) bool {
+	for _, target := range renamed {
+		if target == name {
+			return true
+		}
+	}
+	return false
+}
+
+func renameOf(c Change, newName string) Change {
+	c.Action, c.Attribute, c.Old, c.New = Modified, "name", c.Name, newName
+	return c
 }
 
 func index(ds []metascan.Dataset) map[key]metascan.Dataset {

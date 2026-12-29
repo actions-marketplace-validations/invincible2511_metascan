@@ -14,7 +14,7 @@ func (r Report) WriteText(w io.Writer) error {
 		fmt.Fprintln(bw, "No schema changes.")
 		return bw.Flush()
 	}
-	fmt.Fprintf(bw, "%s, %d breaking\n", plural(len(r.Changes), "change"), r.BreakingCount())
+	fmt.Fprintln(bw, r.summary())
 	current := ""
 	for i, c := range r.Changes {
 		if i == 0 || c.Dataset != current {
@@ -28,6 +28,16 @@ func (r Report) WriteText(w io.Writer) error {
 
 // String renders the change on one line, without the dataset name.
 func (c Change) String() string {
+	switch {
+	case c.Allowed != "":
+		return fmt.Sprintf("%s  [allowed %s: %s]", c.describe(), c.Rule, c.Allowed)
+	case c.Severity == SeverityBreaking, c.Severity == SeverityRisky:
+		return fmt.Sprintf("%s  [%s: %s]", c.describe(), c.Severity, c.Rule)
+	}
+	return c.describe()
+}
+
+func (c Change) describe() string {
 	var b strings.Builder
 	switch c.Action {
 	case Added:
@@ -53,10 +63,15 @@ func (c Change) String() string {
 		}
 		b.WriteString(" " + orNone(c.Old) + " -> " + orNone(c.New))
 	}
-	if c.Breaking {
-		b.WriteString("  [breaking]")
-	}
 	return b.String()
+}
+
+func (r Report) summary() string {
+	s := fmt.Sprintf("%s, %d breaking, %d risky", plural(len(r.Changes), "change"), r.BreakingCount(), r.RiskyCount())
+	if n := r.AllowedCount(); n > 0 {
+		s += fmt.Sprintf(", %d allowed", n)
+	}
+	return s
 }
 
 func orNone(s string) string {
