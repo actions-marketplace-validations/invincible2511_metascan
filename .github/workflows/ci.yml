@@ -24,3 +24,46 @@ jobs:
       # Kafka integration tests run against real containers here.
       - name: test
         run: go test -race -count=1 ./...
+
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go build -o metascan-ci ./cmd/metascan
+      - name: safe change passes
+        uses: ./
+        with:
+          old: testdata/action/old.json
+          new: testdata/action/safe.json
+          metascan: ./metascan-ci
+      - name: breaking change fails
+        id: breaking
+        continue-on-error: true
+        uses: ./
+        with:
+          old: testdata/action/old.json
+          new: testdata/action/breaking.json
+          metascan: ./metascan-ci
+      - run: test "$OUTCOME" = failure
+        env:
+          OUTCOME: ${{ steps.breaking.outcome }}
+      - name: approved change passes
+        uses: ./
+        with:
+          old: testdata/action/old.json
+          new: testdata/action/breaking.json
+          allow: testdata/action/allow.json
+          metascan: ./metascan-ci
+
+  release-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: scripts/build-release.sh v0.0.0-ci
+      - run: tar -xzf dist/metascan_linux_amd64.tar.gz -C "$RUNNER_TEMP" && "$RUNNER_TEMP/metascan" version | grep -qx "metascan v0.0.0-ci"

@@ -1,0 +1,11 @@
+{
+  "version": "1",
+  "allow": [
+    {
+      "rule": "field-removed",
+      "dataset": "public.orders",
+      "name": "status",
+      "reason": "replaced by order_events"
+    }
+  ]
+}

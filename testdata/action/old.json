@@ -1,0 +1,28 @@
+{
+  "schema_version": "1",
+  "source": {
+    "type": "postgres",
+    "name": "shop"
+  },
+  "datasets": [
+    {
+      "namespace": "public",
+      "name": "orders",
+      "kind": "table",
+      "fields": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "position": 1
+        },
+        {
+          "name": "status",
+          "type": "character varying(20)",
+          "nullable": true,
+          "position": 2
+        }
+      ]
+    }
+  ]
+}
