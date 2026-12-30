@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 (2026-12-30)
+
+### Added
+
+- `metascan check` compares live sources with their committed snapshots in one step, and `metascan check --update` writes the snapshots. `metascan.json` lists the sources; one file can hold several databases and Kafka clusters.
+- `--base origin/main` compares with the snapshot on the target branch, so regenerating or moving the snapshot in a pull request does not hide a breaking change. It also fails when the snapshot in the branch is out of date. A weaker `metascan.json`, for example with a lower `fail_on` or without a source, gives a warning only. The GitHub Action uses it by itself in pull requests and merge queues.
+- Advice in the text and Markdown reports on how to make each breaking or risky change safely, and `metascan explain` for the details of a rule.
+- `--allow-template` for `check` and `diff` prints ready allow entries for the changes that fail.
+- Connection errors say what to do next, and a connection string that cannot be parsed is never printed.
+
+### Changed
+
+- A `jdbc:` URL for PostgreSQL is refused. Before, it was ignored and metascan connected to localhost.
+- The GitHub Action runs `metascan check` when `old` and `new` are left out.
+- `extract` fails when a schema or database named with `--schema` does not exist. Before, it wrote a snapshot without it, which looked as if all its tables had been removed.
+
 ## 0.2.0 (2026-12-29)
 
 ### Added
