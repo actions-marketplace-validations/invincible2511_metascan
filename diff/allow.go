@@ -40,6 +40,16 @@ func (a Allow) String() string {
 	return s
 }
 
+// NewAllowList returns an entry for each change, for a person to complete: the
+// reasons are empty, and ReadAllowFile refuses entries without a reason.
+func NewAllowList(changes []Change) AllowList {
+	l := AllowList{Version: AllowVersion, Allow: []Allow{}}
+	for _, c := range changes {
+		l.Allow = append(l.Allow, Allow{Rule: c.Rule, Dataset: c.Dataset, Name: c.Name})
+	}
+	return l
+}
+
 // ReadAllowFile reads and validates an allow file. Unknown keys are errors,
 // because a misspelt key would silently change what is allowed.
 func ReadAllowFile(path string) (AllowList, error) {

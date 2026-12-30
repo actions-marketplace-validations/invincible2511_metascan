@@ -24,8 +24,10 @@ var version = ""
 const usage = `metascan extracts schema metadata to JSON and detects schema drift.
 
 Usage:
+  metascan check [flags] [SOURCE ...]
   metascan extract --source postgres|mysql|kafka [flags]
   metascan diff [flags] OLD.json NEW.json
+  metascan explain [RULE ...]
   metascan version
 
 Run "metascan <command> -h" for the flags of a command.
@@ -41,6 +43,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 	switch cmd, rest := args[0], args[1:]; cmd {
+	case "check":
+		return runCheck(rest, stdout, stderr)
+	case "explain":
+		return runExplain(rest, stdout, stderr)
 	case "extract":
 		return runExtract(rest, stdout, stderr)
 	case "diff":
@@ -103,6 +109,9 @@ func fail(stderr io.Writer, err error) int {
 	var fe flagError
 	if !errors.As(err, &fe) {
 		fmt.Fprintln(stderr, "metascan:", err)
+		if hint := hintFor(err); hint != "" {
+			fmt.Fprintln(stderr, hint)
+		}
 	}
 	return exitError
 }

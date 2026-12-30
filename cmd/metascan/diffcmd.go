@@ -16,6 +16,32 @@ type diffConfig struct {
 	format           string
 	failOn           string
 	allow            string
+	allowTemplate    bool
+}
+
+func validFailOn(v string) bool {
+	return v == "breaking" || v == "risky" || v == "any" || v == "none"
+}
+
+func validFormat(v string) bool { return v == "text" || v == "json" || v == "markdown" }
+
+// failing returns the changes that make the command exit with status 1.
+func failing(r diff.Report, failOn string) []diff.Change {
+	var out []diff.Change
+	for _, c := range r.Changes {
+		breaking, risky := c.Severity == diff.SeverityBreaking, c.Severity == diff.SeverityRisky
+		if c.Allowed == "" && (failOn == "any" || breaking && failOn != "none" || risky && failOn == "risky") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func writeAllowTemplate(w io.Writer, changes []diff.Change) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	return enc.Encode(diff.NewAllowList(changes))
 }
 
 func parseDiff(args []string, stderr io.Writer) (diffConfig, error) {
@@ -31,6 +57,7 @@ func parseDiff(args []string, stderr io.Writer) (diffConfig, error) {
 	fs.StringVar(&cfg.format, "format", "text", "report format: text, json or markdown")
 	fs.StringVar(&cfg.failOn, "fail-on", "breaking", "exit 1 on: breaking, risky (or breaking), any or none")
 	fs.StringVar(&cfg.allow, "allow", "", "JSON file of reviewed changes that do not count for --fail-on")
+	fs.BoolVar(&cfg.allowTemplate, "allow-template", false, "print an allow file for the changes that fail, instead of the report")
 
 	positional, err := parseArgs(fs, args)
 	if err != nil {
@@ -40,17 +67,13 @@ func parseDiff(args []string, stderr io.Writer) (diffConfig, error) {
 		return cfg, fmt.Errorf("diff: want 2 snapshot files, got %d", len(positional))
 	}
 	cfg.oldPath, cfg.newPath = positional[0], positional[1]
-	switch cfg.failOn {
-	case "breaking", "risky", "any", "none":
-	default:
+	if !validFailOn(cfg.failOn) {
 		return cfg, fmt.Errorf("diff: --fail-on must be breaking, risky, any or none, not %q", cfg.failOn)
 	}
 	if *asJSON {
 		cfg.format = "json"
 	}
-	switch cfg.format {
-	case "text", "json", "markdown":
-	default:
+	if !validFormat(cfg.format) {
 		return cfg, fmt.Errorf("diff: --format must be text, json or markdown, not %q", cfg.format)
 	}
 	return cfg, nil
@@ -83,15 +106,17 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "metascan: warning: %s\n", w)
 		}
 	}
-	switch cfg.format {
-	case "json":
+	switch {
+	case cfg.allowTemplate:
+		err = writeAllowTemplate(stdout, failing(report, cfg.failOn))
+	case cfg.format == "json":
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		err = enc.Encode(struct {
 			Breaking bool `json:"breaking"`
 			diff.Report
 		}{report.HasBreaking(), report})
-	case "markdown":
+	case cfg.format == "markdown":
 		err = report.WriteMarkdown(stdout)
 	default:
 		err = report.WriteText(stdout)
@@ -100,10 +125,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, err)
 	}
 
-	switch {
-	case cfg.failOn == "breaking" && report.HasBreaking(),
-		cfg.failOn == "risky" && report.BreakingCount()+report.RiskyCount() > 0,
-		cfg.failOn == "any" && len(report.Changes) > report.AllowedCount():
+	if len(failing(report, cfg.failOn)) > 0 {
 		return exitChanges
 	}
 	return exitOK

@@ -26,9 +26,11 @@ func createTopics(ctx context.Context, t *testing.T, brokers []string) {
 	if _, err := adm.CreateTopic(ctx, 3, 1, map[string]*string{"retention.ms": kadm.StringPtr("3600000")}, "orders"); err != nil {
 		t.Fatalf("create orders: %v", err)
 	}
+	deleteLater(t, brokers, "orders")
 	if _, err := adm.CreateTopic(ctx, 1, 1, nil, "payments"); err != nil {
 		t.Fatalf("create payments: %v", err)
 	}
+	deleteLater(t, brokers, "payments")
 	// Real brokers propagate new topics to metadata asynchronously.
 	for {
 		topics, err := adm.ListTopics(ctx, "orders", "payments")
@@ -41,6 +43,24 @@ func createTopics(ctx context.Context, t *testing.T, brokers []string) {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
+}
+
+// deleteLater removes a topic that the test created, so that the test can run
+// again on the same broker.
+func deleteLater(t *testing.T, brokers []string, topic string) {
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer cl.Close()
+		if _, err := kadm.NewClient(cl).DeleteTopic(ctx, topic); err != nil {
+			t.Errorf("delete %s: %v", topic, err)
+		}
+	})
 }
 
 // checkTopics asserts the layout created by createTopics.
@@ -87,7 +107,7 @@ func TestExtractFake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cluster.Close()
+	t.Cleanup(cluster.Close)
 	brokers := cluster.ListenAddrs()
 	createTopics(ctx, t, brokers)
 

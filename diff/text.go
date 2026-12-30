@@ -7,7 +7,8 @@ import (
 	"strings"
 )
 
-// WriteText writes a human-readable report grouped by dataset.
+// WriteText writes a human-readable report grouped by dataset, followed by
+// advice for each rule that makes a change breaking or risky.
 func (r Report) WriteText(w io.Writer) error {
 	bw := bufio.NewWriter(w)
 	if len(r.Changes) == 0 {
@@ -22,6 +23,12 @@ func (r Report) WriteText(w io.Writer) error {
 			fmt.Fprintf(bw, "\n%s\n", current)
 		}
 		fmt.Fprintf(bw, "  %s\n", c)
+	}
+	if rules := r.advice(); len(rules) > 0 {
+		fmt.Fprint(bw, "\nHow to make these changes safely:\n")
+		for _, rule := range rules {
+			fmt.Fprintf(bw, "  %s: %s\n", rule, rule.Explain().Safely)
+		}
 	}
 	return bw.Flush()
 }

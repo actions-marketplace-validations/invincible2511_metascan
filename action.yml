@@ -1,26 +1,35 @@
 name: metascan schema diff
-description: Compare two PostgreSQL, MySQL or Kafka schema snapshots and fail on breaking changes
+description: Fail a pull request that makes a breaking schema change in PostgreSQL, MySQL or Kafka
 author: invincible2511
 branding:
   icon: git-pull-request
   color: blue
 
 inputs:
-  old:
-    description: Path of the committed snapshot
-    required: true
-  new:
-    description: Path of the snapshot to check
-    required: true
+  config:
+    description: Configuration file with the sources to check (default metascan.json)
+    default: ""
+  base:
+    description: >-
+      Compare with the snapshots in another commit. For a branch, that is the commit where this one left it; a tag or
+      commit is used as it is. The default is the target branch in a pull request or merge queue, and the files in this
+      checkout for other events. Use "none" to always use the files in this checkout.
+    default: ""
   fail-on:
-    description: "Fail on: breaking, risky (or breaking), any or none"
-    default: breaking
+    description: "Fail on: breaking, risky (or breaking), any or none (default fail_on in the configuration, or breaking)"
+    default: ""
+  old:
+    description: To compare two files instead, the path of the old snapshot
+    default: ""
+  new:
+    description: To compare two files instead, the path of the new snapshot
+    default: ""
   allow:
-    description: Path of a file with approved exceptions
+    description: Path of a file with approved exceptions, only with old and new
     default: ""
   version:
     description: metascan release to download
-    default: v0.2.0
+    default: v0.3.0
   metascan:
     description: Path of a metascan binary to use instead of downloading one
     default: ""
@@ -31,6 +40,9 @@ runs:
     - shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/action.sh"'
       env:
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         INPUT_OLD: ${{ inputs.old }}
         INPUT_NEW: ${{ inputs.new }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}

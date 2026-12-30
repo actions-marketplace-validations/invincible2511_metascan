@@ -91,6 +91,10 @@ func TestWriteMarkdown(t *testing.T) {
 |---|---|---|---|
 | **risky** | <code>t</code> | <code>&#126; topic: partitions 3 -&gt; 6</code> | <code>topic-partitions-changed</code> |
 
+How to make these changes safely:
+
+- <code>topic-partitions-changed</code>: ` + diff.RuleTopicPartitionsChanged.Explain().Safely + `
+
 | Allowed | Change | Rule | Reason |
 |---|---|---|---|
 | <code>public.users</code> | <code>- field email: text</code> | <code>field-removed</code> | <code>unused</code> |

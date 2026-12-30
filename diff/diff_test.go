@@ -322,6 +322,10 @@ public.orders
 public.users
   ~ field id: type bigint -> integer  [breaking: field-type-changed]
   + field note: text
+
+How to make these changes safely:
+  dataset-removed: ` + diff.RuleDatasetRemoved.Explain().Safely + `
+  field-type-changed: ` + diff.RuleFieldTypeChanged.Explain().Safely + `
 `
 	if buf.String() != want {
 		t.Errorf("WriteText() =\n%s\nwant:\n%s", buf.String(), want)

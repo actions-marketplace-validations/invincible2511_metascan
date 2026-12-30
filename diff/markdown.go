@@ -36,6 +36,10 @@ func (r Report) WriteMarkdown(w io.Writer) error {
 		for _, c := range shown {
 			fmt.Fprintf(bw, "| **%s** | %s | %s | %s |\n", c.Severity, code(c.Dataset), code(c.describe()), code(string(c.Rule)))
 		}
+		fmt.Fprint(bw, "\nHow to make these changes safely:\n\n")
+		for _, rule := range r.advice() {
+			fmt.Fprintf(bw, "- %s: %s\n", code(string(rule)), rule.Explain().Safely)
+		}
 	}
 	if len(allowed) > 0 {
 		fmt.Fprint(bw, "\n| Allowed | Change | Rule | Reason |\n|---|---|---|---|\n")
@@ -54,6 +58,9 @@ func (r Report) WriteMarkdown(w io.Writer) error {
 }
 
 var cellEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "|", "&#124;", "`", "&#96;", "*", "&#42;", "_", "&#95;", "[", "&#91;", "@", "&#64;", "\\", "&#92;", "~", "&#126;", "\r", "", "\n", " ")
+
+// MarkdownCode formats text from a file or a database as inline code.
+func MarkdownCode(s string) string { return code(s) }
 
 // code formats database text as inline code. It uses HTML with entities
 // because names, defaults and comments can hold pipes, backticks and markup.

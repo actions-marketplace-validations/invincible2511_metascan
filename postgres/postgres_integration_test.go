@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,6 +178,9 @@ ALTER TABLE metascan_it.orders ADD COLUMN note text;`)
 	after, err := c.Extract(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := (&postgres.Connector{DSN: dsn, Schemas: []string{schema, "metascan_typo"}}).Extract(ctx); err == nil || !strings.HasSuffix(err.Error(), "no such schema: metascan_typo") {
+		t.Errorf("error for a missing schema = %v", err)
 	}
 	report := diff.Compare(before, after)
 	if !report.HasBreaking() || len(report.Changes) != 2 {

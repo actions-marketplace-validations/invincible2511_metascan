@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,6 +181,9 @@ func TestExtract(t *testing.T) {
 	// name is removed together with its prefix index.
 	if !report.HasBreaking() || len(report.Changes) != 3 {
 		t.Errorf("drift report = %+v", report.Changes)
+	}
+	if _, err := (&mysql.Connector{DSN: dsn, Databases: []string{database, "metascan_typo"}}).Extract(ctx); err == nil || !strings.HasSuffix(err.Error(), "cannot see it: metascan_typo") {
+		t.Errorf("error for a missing database = %v", err)
 	}
 }
 

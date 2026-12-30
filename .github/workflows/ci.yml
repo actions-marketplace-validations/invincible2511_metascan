@@ -58,6 +58,47 @@ jobs:
           allow: testdata/action/allow.json
           metascan: ./metascan-ci
 
+  action-check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go build -o metascan-ci ./cmd/metascan
+      - run: scripts/test-action.sh "$PWD/metascan-ci" "$RUNNER_TEMP/pr"
+      # These two differ only in base, so together they show that it is passed
+      # on. The table is gone now, hence fail-on none.
+      - name: base from the input
+        id: base
+        continue-on-error: true
+        uses: ./
+        with:
+          config: ${{ runner.temp }}/pr/full/metascan.json
+          base: does-not-exist
+          fail-on: none
+          metascan: ./metascan-ci
+      - run: test "$OUTCOME" = failure
+        env:
+          OUTCOME: ${{ steps.base.outcome }}
+      - name: fail-on from the input
+        uses: ./
+        with:
+          config: ${{ runner.temp }}/pr/full/metascan.json
+          base: none
+          fail-on: none
+          metascan: ./metascan-ci
+
   release-build:
     runs-on: ubuntu-latest
     steps:

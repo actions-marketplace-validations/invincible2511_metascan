@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -22,6 +24,7 @@ type Connector struct {
 	DSN string
 	// Schemas limits extraction to these schemas. Empty means every schema
 	// except pg_catalog, information_schema and pg_toast/pg_temp schemas.
+	// Extract fails if one of them does not exist.
 	Schemas []string
 }
 
@@ -34,7 +37,7 @@ func (c *Connector) Extract(ctx context.Context) (metascan.Catalog, error) {
 	if c.DSN == "" {
 		return metascan.Catalog{}, errors.New("postgres: DSN is empty")
 	}
-	conn, err := pgx.Connect(ctx, c.DSN)
+	conn, err := connect(ctx, c.DSN)
 	if err != nil {
 		return metascan.Catalog{}, fmt.Errorf("postgres: connect: %w", err)
 	}
@@ -55,6 +58,9 @@ func (c *Connector) Extract(ctx context.Context) (metascan.Catalog, error) {
 	var schemas []string
 	if len(c.Schemas) > 0 {
 		schemas = c.Schemas
+		if err := checkSchemas(ctx, tx, schemas); err != nil {
+			return metascan.Catalog{}, err
+		}
 	}
 	b := builder{byKey: map[relKey]int{}}
 	steps := []struct {
@@ -74,6 +80,36 @@ func (c *Connector) Extract(ctx context.Context) (metascan.Catalog, error) {
 	cat.Datasets = b.datasets
 	cat.Sort()
 	return cat, nil
+}
+
+func connect(ctx context.Context, dsn string) (*pgx.Conn, error) {
+	// The driver does not refuse a JDBC URL; it ignores it and connects to
+	// localhost. Its own parse error can show the password.
+	cfg, err := pgx.ParseConfig(dsn)
+	var file *fs.PathError
+	switch {
+	case errors.As(err, &file):
+		return nil, file // for example a missing sslrootcert
+	case err != nil, strings.HasPrefix(strings.TrimSpace(dsn), "jdbc:"):
+		return nil, errors.New("cannot parse the connection string")
+	}
+	return pgx.ConnectConfig(ctx, cfg)
+}
+
+// checkSchemas fails on a schema that does not exist. Without this, a misspelt
+// name would look like a schema whose tables were all removed.
+func checkSchemas(ctx context.Context, tx pgx.Tx, schemas []string) error {
+	var missing []string
+	err := tx.QueryRow(ctx, `
+SELECT COALESCE(array_agg(s), '{}') FROM unnest($1::text[]) s
+WHERE NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = s)`, schemas).Scan(&missing)
+	if err != nil {
+		return fmt.Errorf("postgres: schemas: %w", err)
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("postgres: no such schema: %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 type relKey struct{ schema, name string }

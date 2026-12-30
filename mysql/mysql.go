@@ -21,7 +21,8 @@ type Connector struct {
 	DSN string
 	// Databases limits extraction to these databases (schemas). Empty means
 	// every database except mysql, sys, information_schema and
-	// performance_schema.
+	// performance_schema. Extract fails if one of them does not exist or the
+	// user cannot see it.
 	Databases []string
 }
 
@@ -35,7 +36,8 @@ func (c *Connector) Extract(ctx context.Context) (metascan.Catalog, error) {
 	}
 	db, err := sql.Open("mysql", c.DSN)
 	if err != nil {
-		return metascan.Catalog{}, fmt.Errorf("mysql: open: %w", err)
+		// The driver's message can show part of the password.
+		return metascan.Catalog{}, errors.New("mysql: cannot parse the connection string")
 	}
 	defer db.Close()
 	conn, err := db.Conn(ctx)
@@ -50,6 +52,9 @@ func (c *Connector) Extract(ctx context.Context) (metascan.Catalog, error) {
 		return metascan.Catalog{}, fmt.Errorf("mysql: server info: %w", err)
 	}
 
+	if err := checkDatabases(ctx, conn, c.Databases); err != nil {
+		return metascan.Catalog{}, err
+	}
 	where, args := schemaFilter(c.Databases)
 	b := builder{byKey: map[relKey]int{}}
 	steps := []struct {
@@ -69,6 +74,25 @@ func (c *Connector) Extract(ctx context.Context) (metascan.Catalog, error) {
 	cat.Datasets = b.datasets
 	cat.Sort()
 	return cat, nil
+}
+
+// checkDatabases fails on a database that the user cannot see. Without this, a
+// misspelt name would look like a database whose tables were all removed.
+func checkDatabases(ctx context.Context, conn *sql.Conn, databases []string) error {
+	var missing []string
+	for _, d := range databases {
+		var n int
+		if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?", d).Scan(&n); err != nil {
+			return fmt.Errorf("mysql: databases: %w", err)
+		}
+		if n == 0 {
+			missing = append(missing, d)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("mysql: no such database, or this user cannot see it: %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 func schemaFilter(databases []string) (string, []any) {

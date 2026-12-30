@@ -4,7 +4,8 @@ metascan is a small Go library and CLI that exports the schema of PostgreSQL, My
 
 - One model for every source: datasets (tables, views, topics) with fields, types, nullability, defaults, comments, primary keys, foreign keys and indexes.
 - Stable, sorted JSON with a `schema_version`, so snapshots can be committed and reviewed like code.
-- `metascan diff` classifies every change as breaking, risky or safe and exits non-zero on breaking changes.
+- `metascan check` compares a live database or cluster with a committed snapshot, classifies every change as breaking, risky or safe, and exits non-zero on breaking changes.
+- Advice with every breaking or risky change: how to make it without breaking anyone.
 - A [file of approved exceptions](#approve-an-intended-change) for changes you make on purpose.
 - Read-only: it only queries system catalogs and the Kafka admin API.
 
@@ -15,6 +16,84 @@ go install github.com/invincible2511/metascan/cmd/metascan@latest
 ```
 
 Requires Go 1.25 or later. The library has no cgo dependencies. From 0.2.0, each [release](https://github.com/invincible2511/metascan/releases) also has binaries for Linux, macOS and Windows with a `checksums.txt`.
+
+## Quick start: check a database for breaking changes
+
+1. Describe what to check in `metascan.json`, at the root of your repository:
+
+   ```json
+   {
+     "version": "1",
+     "sources": [
+       {
+         "type": "postgres",
+         "dsn_env": "DATABASE_URL",
+         "schemas": ["public"],
+         "snapshot": "schema/snapshot.json"
+       }
+     ]
+   }
+   ```
+
+2. Write the first snapshot, and commit both files:
+
+   ```sh
+   export DATABASE_URL='postgres://reader:secret@localhost:5432/app'
+   metascan check --update
+   ```
+
+3. After a schema change, compare:
+
+   ```sh
+   metascan check
+   ```
+
+   ```text
+   == postgres (schema/snapshot.json)
+   1 change, 1 breaking, 0 risky
+
+   public.customers
+     - field name: character varying(100)  [breaking: field-removed]
+
+   How to make these changes safely:
+     field-removed: Release clients that no longer use the field, then remove it in a later release. For a rename, add the new field, write to both, copy the old values and move readers before you remove the old one.
+   ```
+
+When the change is intended, run `metascan check --update` again and commit the snapshot with the migration. Next, [run it on every pull request](#detect-schema-drift-in-ci).
+
+### Configuration
+
+Paths are relative to `metascan.json`. An unknown key is an error, so a typing mistake cannot switch off a check.
+
+| Key | Meaning |
+|-----|---------|
+| `version` | `"1"` |
+| `fail_on` | `breaking` (default), `risky`, `any` or `none`, as in [`--fail-on`](#compare-two-schema-snapshots) |
+| `sources[].name` | Name in the report; the type if left out |
+| `sources[].type` | `postgres`, `mysql` or `kafka` |
+| `sources[].snapshot` | Path of the committed snapshot |
+| `sources[].allow` | Path of a file with [approved changes](#approve-an-intended-change) |
+| `sources[].allow_stale_snapshot` | `true` if others change this source, such as a shared cluster: with `--base`, an outdated snapshot is then only a warning |
+| `sources[].dsn_env` | PostgreSQL and MySQL: environment variable that holds the connection string; `METASCAN_DSN` if left out |
+| `sources[].schemas` | PostgreSQL schemas or MySQL databases to include; all if left out |
+| `sources[].brokers` or `brokers_env` | Kafka: list of `host:port`, or an environment variable with a comma-separated list |
+| `sources[].tls`, `include_internal`, `all_configs` | Kafka: `true` or `false`, the same as the `extract` flags |
+
+Connection strings never go into this file, because it is committed. One file can hold several sources:
+
+```json
+{
+  "version": "1",
+  "sources": [
+    { "name": "app", "type": "postgres", "dsn_env": "DATABASE_URL", "snapshot": "schema/app.json" },
+    { "name": "events", "type": "kafka", "brokers_env": "KAFKA_BROKERS", "snapshot": "schema/events.json" }
+  ]
+}
+```
+
+`metascan check` checks all of them, and `metascan check events` only one. If one source cannot be reached, the others are still reported and the exit status is 2.
+
+Useful flags: `--base` ([below](#detect-schema-drift-in-ci)), `--fail-on`, `--format text|json|markdown`, `--summary-file` to append a Markdown report to a file, and `--timeout` (default 5m).
 
 ## Export PostgreSQL schema to JSON
 
@@ -63,6 +142,8 @@ shop.orders
 shop.refunds
   + dataset: table
 ```
+
+The report ends with advice for each breaking and risky rule. `metascan explain field-removed` prints the full explanation of a rule, and `metascan explain` lists all of them.
 
 Use `--format json` for machine-readable output (`--json` is a shortcut) or `--format markdown` for a pull request. Flags may come before or after the file names.
 
@@ -135,22 +216,20 @@ List reviewed changes in a file, and they no longer fail the build. They still a
 }
 ```
 
-```sh
-metascan diff --allow schema/allow.json schema/snapshot.json current.json
-```
+Name the file as `allow` of the source in `metascan.json`, or pass it to `metascan diff --allow`. You do not have to write the entries by hand: `metascan check --allow-template` and `metascan diff --allow-template` print one for each change that fails. Only the reason is left to fill in, and an entry without a reason is refused.
 
 `rule`, `dataset` and `name` must match the report exactly. Leave `name` out for a change to the dataset itself. A renamed index or key is listed under its old name. `expires` is optional and is the last day the entry applies, in UTC. metascan warns about entries that have expired or match nothing. Remove those: an entry does not record the old and new values, so it would also cover a later change with the same rule and name.
 
 ## Detect schema drift in CI
 
-Commit a snapshot next to your migrations. In CI, apply the migrations to a fresh database, extract again, and compare. This GitHub Actions job fails a pull request whose migrations make a breaking change:
+Set up `metascan.json` and a first snapshot as in the [quick start](#quick-start-check-a-database-for-breaking-changes). This GitHub Actions job then applies the migrations to a fresh database and fails a pull request that makes a breaking change:
 
 ```yaml
-name: schema-drift
+name: schema
 on: pull_request
 
 jobs:
-  drift:
+  check:
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -161,25 +240,31 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      METASCAN_DSN: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.25"
-      - run: go install github.com/invincible2511/metascan/cmd/metascan@v0.2.0
       - name: Apply migrations
         run: ./scripts/migrate.sh   # replace with your migration tool
-      - run: metascan extract --source postgres --schema public --no-timestamp -o current.json
-      - uses: invincible2511/metascan@v0.2.0
-        with:
-          old: schema/snapshot.json
-          new: current.json
+      - uses: invincible2511/metascan@v0.3.0
 ```
 
-The action prints the report, adds it to the job summary, and fails the job on breaking changes. Optional inputs: `fail-on`, `allow` and `version`. Outside GitHub Actions, run `metascan diff schema/snapshot.json current.json`.
+The action prints the report, adds it to the job summary, and fails the job on breaking changes. Use the same database version here as for `metascan check --update`, because versions can spell a type or default differently. Optional inputs: `config`, `base`, `fail-on` and `version`. With `old` and `new` it compares two snapshot files instead, and then also takes `allow`.
 
-When a breaking change is intended, regenerate `schema/snapshot.json` in the same pull request so reviewers see the change in the diff. If the snapshot should stay as it is, [approve the change](#approve-an-intended-change) instead.
+**The check compares with the target branch.** If it used the snapshot in the pull request, regenerating that file would hide the breaking change. In a pull request or merge queue the action does this by itself. Elsewhere, use `--base`:
+
+```sh
+git fetch origin main
+metascan check --base origin/main
+```
+
+With `--base`:
+
+- For a branch, the snapshot comes from the commit where yours left it, so newer work on `main` is not reported as removed here. A tag or commit, and `FETCH_HEAD`, is used exactly: `--base v1.4.0` shows what changed since that release.
+- The snapshot path comes from `metascan.json` in that commit, so moving the snapshot does not hide a change. If `metascan.json` itself moves, there is nothing to compare with. The report then says so, but the check can pass.
+- The check also fails when the snapshot in your branch does not match the live source. Otherwise an unrecorded column could be merged, and nobody would notice when it is removed later. Run `metascan check --update` with every schema change.
+- The report warns when `metascan.json` checks less than before: a lower `fail_on`, a source that is gone, or a new `allow_stale_snapshot`. These do not fail the check, and neither does a new entry in the allow file, so review changes to both files.
+
+For a breaking change that is intended, update the snapshot and [approve the change](#approve-an-intended-change) in the same pull request. Both are then visible to reviewers.
 
 ## Library usage
 
@@ -292,7 +377,7 @@ Datasets are sorted by namespace and name, fields by position, keys and indexes 
 ## FAQ
 
 **How do I detect breaking schema changes before they reach production?**
-Commit a snapshot, extract from a database with the new migrations applied, and run `metascan diff`. It exits 1 on breaking changes. See [Detect schema drift in CI](#detect-schema-drift-in-ci).
+Commit a snapshot, apply the new migrations to a test database, and run `metascan check`. It exits 1 on breaking changes. See [Detect schema drift in CI](#detect-schema-drift-in-ci).
 
 **Does metascan read or copy table data?**
 No. It queries only `pg_catalog`, `information_schema` and the Kafka admin API.
